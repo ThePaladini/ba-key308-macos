@@ -73,6 +73,8 @@ The `bakey info` command used for it is read-only.
     pin to show it next to the menu bar icon ([docs/BATTERIES.md](docs/BATTERIES.md)).
   - **Sleep time**: how long the keyboard waits, idle, before it turns off its lights and disconnects
     (1–40 minutes or never; the Windows app only offers it on the 2.4G receiver).
+  - **Software volume for HDMI/DisplayPort monitors** that have no volume in macOS: the volume keys and
+    the knob work again, with an on-screen indicator ([docs/SOFT-VOLUME.md](docs/SOFT-VOLUME.md)).
   - Launch at login.
 - **Key Painter**: click or drag to color individual keys. Includes an eyedropper, fill, built-in
   layouts (WASD, arrows, rainbow…) and saved layouts. Colors are re-sent when the keyboard reconnects.
@@ -184,6 +186,7 @@ other models are welcome.
 | [BLUETOOTH.md](docs/BLUETOOTH.md) | Why Bluetooth is slow for lighting, the experiments, the row-diffing workaround |
 | [SOFT-EFFECTS.md](docs/SOFT-EFFECTS.md) | Mac-rendered effects, the native Raindrop speed investigation, adding an effect |
 | [DAREU-CATALOG.md](docs/DAREU-CATALOG.md) | Every product in Dareu's public catalog: platform, firmware type, and what that means for compatibility |
+| [SOFT-VOLUME.md](docs/SOFT-VOLUME.md) | Software volume for fixed-volume outputs: Core Audio tap, keys, permissions |
 | [BATTERIES.md](docs/BATTERIES.md) | How the Bluetooth battery levels are read, and their limits |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Code organization and design decisions |
 | [SAFETY.md](docs/SAFETY.md) | Commands that can brick the keyboard, and how this project prevents them |

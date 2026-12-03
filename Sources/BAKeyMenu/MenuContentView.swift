@@ -37,6 +37,9 @@ struct MenuContentView: View {
             Divider()
             BluetoothBatteriesSection()
 
+            Divider()
+            SoftVolumeSection()
+
             if let error = store.lastError {
                 Text(error)
                     .font(.caption)

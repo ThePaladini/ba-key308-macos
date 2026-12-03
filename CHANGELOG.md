@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0 — 2026-12-03
+
+**New**
+- **Software volume for fixed outputs (HDMI/DP).** Monitors that play audio over HDMI or DisplayPort often
+  give macOS no volume control: the slider is grey and the keys show a crossed-out speaker. Turn this on in
+  the menu and, while such an output is the default, the app routes its audio through its own volume
+  (Core Audio process tap), takes over the volume keys and the knob (1/16 steps, Shift+Option for 1/64,
+  mute) and shows its own volume indicator. Outputs with a real volume are left alone. The level is saved per
+  output. Needs macOS 14.2+, plus the Accessibility and System Audio Recording permissions.
+  See [docs/SOFT-VOLUME.md](docs/SOFT-VOLUME.md).
+- **Sound settings for the software volume**, against distorted monitor speakers: a peak limiter (on by
+  default, never goes past −1 dBFS), a lower maximum volume (down to −12 dB) and a bass cut (80/120/180 Hz).
+  The menu shows input peak and limiter activity over the last 5 seconds.
+
 ## 1.2.1 — 2026-10-25
 
 **Fixed**

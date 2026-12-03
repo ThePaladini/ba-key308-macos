@@ -5,12 +5,14 @@ import SwiftUI
 struct BAKeyMenuApp: App {
     @StateObject private var store = KeyboardStore()
     @StateObject private var batteries = BatteryMonitor()
+    @StateObject private var softVolume = SoftVolumeController()
 
     var body: some Scene {
         MenuBarExtra {
             MenuContentView()
                 .environmentObject(store)
                 .environmentObject(batteries)
+                .environmentObject(softVolume)
         } label: {
             MenuBarLabel(store: store, batteries: batteries)
         }

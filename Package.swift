@@ -15,10 +15,18 @@ let package = Package(
             name: "BAKeyCore",
             linkerSettings: [.linkedFramework("IOKit")]
         ),
+        // Real-time audio callback of the software volume, in C (no Swift runtime on the audio thread).
+        .target(name: "SoftVolumeDSP"),
+        // Software volume for fixed outputs (HDMI/DP): Core Audio tap + aggregate device, volume keys.
+        .target(
+            name: "SoftVolume",
+            dependencies: ["SoftVolumeDSP"],
+            linkerSettings: [.linkedFramework("CoreAudio"), .linkedFramework("ApplicationServices")]
+        ),
         // The menu bar app (SwiftUI).
         .executableTarget(
             name: "BAKeyMenu",
-            dependencies: ["BAKeyCore"]
+            dependencies: ["BAKeyCore", "SoftVolume"]
         ),
         // Command-line tool for scripting and protocol exploration.
         .executableTarget(
@@ -28,6 +36,10 @@ let package = Package(
         .testTarget(
             name: "BAKeyCoreTests",
             dependencies: ["BAKeyCore"]
+        ),
+        .testTarget(
+            name: "SoftVolumeTests",
+            dependencies: ["SoftVolume", "SoftVolumeDSP"]
         ),
     ]
 )

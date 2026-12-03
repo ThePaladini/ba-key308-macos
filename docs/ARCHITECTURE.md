@@ -43,6 +43,8 @@ BAKeyMenu/
 │   │   ├── FrameDiffer.swift     (send only changed rows / fill packets; Bluetooth speed-up)
 │   │   ├── KeyPressMonitor.swift (key presses: raw HID, falls back to CGEventTap)
 │   │   └── KeyLayout.swift       (generated from the Windows app, then calibrated)
+│   ├── SoftVolumeDSP/      C audio callback for the software volume (atomic gain, no allocation)
+│   ├── SoftVolume/         software volume: Core Audio tap + aggregate, device queries, volume keys
 │   ├── BAKeyMenu/          the menu bar app
 │   │   ├── BAKeyMenuApp.swift    (MenuBarExtra + "Key Painter" Window scenes)
 │   │   ├── KeyboardStore.swift
@@ -50,9 +52,11 @@ BAKeyMenu/
 │   │   ├── MenuContentView.swift
 │   │   ├── KeyPainterView.swift
 │   │   ├── Presets.swift         (built-in layouts, RGB↔Color)
-│   │   └── SoftEffects.swift     (Mac-rendered effects: key-press Raindrop, Rain, Wave, Breathing)
+│   │   ├── SoftEffects.swift     (Mac-rendered effects: key-press Raindrop, Rain, Wave, Breathing)
+│   │   ├── SoftVolumeController.swift, SoftVolumeSection.swift, VolumeHUD.swift  (docs/SOFT-VOLUME.md)
 │   └── bakey/              CLI (main.swift) + Lab.swift (Bluetooth experiments)
 ├── Tests/BAKeyCoreTests/   descriptor, packets, layout, safety
+├── Tests/SoftVolumeTests/  volume curve, steps, key parsing, the C render path
 ├── Resources/              Info.plist (LSUIElement = menu bar only), AppIcon.icns
 ├── scripts/build-app.sh    builds, signs (dev cert or ad-hoc), --install to /Applications
 ├── scripts/make-dev-cert.sh  one-time self-signed signing identity

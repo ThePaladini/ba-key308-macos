@@ -86,3 +86,15 @@ never happened.
 Fixed in 1.2.0: the app no longer sends the "fill" packet through the receiver, which made it reset.
 If anything similar happens, `~/Library/Logs/BA-KEY Menu.log` shows each connect, error and
 "HID devices changed" event with timestamps. Please attach it to a bug report.
+
+### Software volume: the monitor went silent
+
+The process tap mutes the original audio and, without the **System Audio Recording** permission, hands the
+app silence. Allow "BA-KEY Menu" under System Settings → Privacy & Security → Screen & System Audio Recording
+(the menu has a button), or turn the feature off: the audio comes back right away. The log
+(`~/Library/Logs/BA-KEY Menu.log`) has the `soft volume:` lines.
+
+### Software volume: the slider works but the keys don't
+
+Taking keys away from macOS needs **Accessibility** (Input Monitoring only allows listening). Enable
+"BA-KEY Menu" under Privacy & Security → Accessibility. The app notices within 2 seconds.
