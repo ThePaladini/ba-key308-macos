@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.0 — 2026-12-15
+
+**New**
+- **Bass, Mid and Treble** controls for the software volume (menu → Sound), with a selectable mid frequency
+  (500 Hz–2.5 kHz). Lowering Mid fixes the "nasal" sound of small monitor speakers at high volume.
+- **Sound presets**: Flat, iMac 27" 2011 (A1312) and Voice. The iMac one was tuned by ear on a converted
+  A1312 (bass cut 180 Hz, mid −8 dB at 500 Hz, treble +4 dB); see docs/SOFT-VOLUME.md.
+
+**Fixed**
+- **No sound with a multi-output device.** The software volume muted the apps but couldn't play the copy. It now
+  plays to the real devices inside the multi-output, and the knob controls all of them together.
+- The software volume never leaves the Mac silent: if its copy can't play, the original audio comes back. It also
+  rebuilds after coreaudiod restarts.
+
 ## 1.3.0 — 2026-12-03
 
 **New**

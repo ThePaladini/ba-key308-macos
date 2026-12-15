@@ -180,6 +180,24 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(rms(hz: 2000, cut: 120), rms(hz: 2000, cut: 0), accuracy: 0.01)
     }
 
+    func testMidCutHitsOnlyTheMids() {
+        func level(hz: Double, midDB: Float) -> Double {
+            let s = SVRenderStateCreate()
+            defer { SVRenderStateDestroy(s) }
+            SVRenderStateConfigure(s, 48_000, 0.015)
+            SVRenderStateSetLimiter(s, 0, 1)
+            SVRenderStateSetTone(s, 0, midDB, 0, 1000)
+            let frames = 24_000
+            var input = [Float]()
+            for f in 0..<frames { let v = Float(0.25 * sin(2 * Double.pi * hz * Double(f) / 48_000)); input += [v, v] }
+            let tail = render(s, input: input, frames: frames).suffix(frames)
+            return 20 * log10(Double((tail.reduce(0) { $0 + $1 * $1 } / Float(tail.count)).squareRoot()))
+        }
+        XCTAssertEqual(level(hz: 1000, midDB: -6) - level(hz: 1000, midDB: 0), -6, accuracy: 0.2)
+        XCTAssertEqual(level(hz: 100, midDB: -6) - level(hz: 100, midDB: 0), 0, accuracy: 1.0)
+        XCTAssertEqual(level(hz: 10_000, midDB: -6) - level(hz: 10_000, midDB: 0), 0, accuracy: 1.0)
+    }
+
     func testMonoFeedsBothSidesAndExtraChannelsAreSilent() {
         let s = SVRenderStateCreate()
         defer { SVRenderStateDestroy(s) }
@@ -209,6 +227,85 @@ final class RenderTests: XCTestCase {
             }
         }
         XCTAssertEqual(out, [0.1, 0.2])
+    }
+}
+
+final class MultiOutputTests: XCTestCase {
+    private let composition: [String: Any] = [
+        "master": "speaker", "stacked": 1,
+        "subdevices": [["uid": "speaker", "drift": 0, "drift quality": 127], ["uid": "hdmi", "drift": 1]],
+    ]
+
+    func testGroupKeepsClockDriftAndOrder() {
+        let g = AudioDeviceGroup(composition: composition, available: ["hdmi": (id: 2, outputStreams: 1), "speaker": (id: 1, outputStreams: 1)])
+        XCTAssertEqual(g?.members.map(\.uid), ["speaker", "hdmi"])
+        XCTAssertEqual(g?.members.map(\.driftCompensation), [false, true])
+        XCTAssertEqual(g?.mainUID, "speaker")
+        XCTAssertEqual(g?.mirrored, true)
+    }
+
+    func testMissingClockFallsBackToTheRemainingDevice() {
+        let g = AudioDeviceGroup(composition: composition, available: ["hdmi": (id: 2, outputStreams: 1)])
+        XCTAssertEqual(g?.mainUID, "hdmi")
+        XCTAssertEqual(g?.members.map(\.driftCompensation), [false])
+        XCTAssertNil(AudioDeviceGroup(composition: composition, available: [:]))
+    }
+
+    /// Stereo in, two stereo devices out: both get left/right, with the gain applied once.
+    private func renderTwoDevices(mirrored: Bool) -> ([Float], [Float]) {
+        let s = SVRenderStateCreate()
+        defer { SVRenderStateDestroy(s) }
+        SVRenderStateConfigure(s, 48_000, 0.015)
+        SVRenderStateSetTargetGain(s, 0.5)
+        SVRenderStateSnapToTarget(s)
+        let groups: [UInt32] = mirrored ? [1, 1] : []
+        _ = SVRenderStateSetMirrorGroups(s, groups, UInt32(groups.count))
+        var input: [Float] = [0.4, -0.2], a: [Float] = [9, 9], b: [Float] = [9, 9]
+        let list = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(list.unsafeMutablePointer) }
+        input.withUnsafeMutableBytes { i in
+            a.withUnsafeMutableBytes { x in
+                b.withUnsafeMutableBytes { y in
+                    list[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 8, mData: x.baseAddress)
+                    list[1] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 8, mData: y.baseAddress)
+                    var inList = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                        mNumberChannels: 2, mDataByteSize: 8, mData: i.baseAddress))
+                    SVRenderStateProcess(s, &inList, list.unsafeMutablePointer)
+                }
+            }
+        }
+        return (a, b)
+    }
+
+    func testEveryMirroredDeviceGetsTheAudio() {
+        let (a, b) = renderTwoDevices(mirrored: true)
+        XCTAssertEqual(a, [0.2, -0.1])
+        XCTAssertEqual(b, [0.2, -0.1])
+    }
+
+    func testUnmirroredChannelsRunOn() {
+        let (a, b) = renderTwoDevices(mirrored: false)
+        XCTAssertEqual(a, [0.2, -0.1])
+        XCTAssertEqual(b, [0, 0])
+    }
+}
+
+final class WatchdogTests: XCTestCase {
+    func testReleasesWhenAppsPlayIntoASilentTap() {
+        var w = SoftVolumeWatchdog()
+        let actions = (1...4).map { w.tick(cycles: UInt64($0), heardAudio: false, someonePlaying: true) }
+        XCTAssertEqual(actions, [.none, .none, .none, .release])
+    }
+
+    func testRealSilenceIsFine() {
+        var w = SoftVolumeWatchdog()
+        for i in 1...20 { XCTAssertEqual(w.tick(cycles: UInt64(i), heardAudio: true, someonePlaying: true), .none) }
+        for i in 21...40 { XCTAssertEqual(w.tick(cycles: UInt64(i), heardAudio: false, someonePlaying: false), .none) }
+    }
+
+    func testRebuildsWhenTheCallbackStalls() {
+        var w = SoftVolumeWatchdog()
+        XCTAssertEqual((0..<3).map { _ in w.tick(cycles: 7, heardAudio: true, someonePlaying: false) }, [.none, .none, .rebuild])
     }
 }
 

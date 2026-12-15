@@ -26,6 +26,15 @@ void SVRenderStateConfigure(SVRenderState *_Nonnull state, double sampleRate, do
 /// Set only while IO is stopped.
 void SVRenderStateSetInputBufferOffset(SVRenderState *_Nonnull state, UInt32 offset);
 
+/// Multi-output: how many output buffers each device has, in order. Every device then gets the input from
+/// channel 0 (the same left/right everywhere). count 0 = a single device. Returns 0 if there are too many
+/// devices. Set only while IO is stopped.
+int SVRenderStateSetMirrorGroups(SVRenderState *_Nonnull state, const UInt32 *_Nullable buffersPerDevice, UInt32 count);
+
+/// Since SVRenderStateConfigure: IO cycles run, and whether any non-zero sample arrived. Any thread.
+unsigned long long SVRenderStateCycles(SVRenderState *_Nonnull state);
+int SVRenderStateHeardAudio(SVRenderState *_Nonnull state);
+
 /// Linear amplitude 0...1 (already mapped through the perceptual curve). Lock-free, any thread.
 void SVRenderStateSetTargetGain(SVRenderState *_Nonnull state, float gain);
 float SVRenderStateGetTargetGain(SVRenderState *_Nonnull state);
@@ -35,6 +44,11 @@ void SVRenderStateSnapToTarget(SVRenderState *_Nonnull state);
 
 /// Bass cut: 2nd-order high-pass at `hz` (0 = off). Small monitor speakers distort on deep bass. Any thread.
 void SVRenderStateSetHighpass(SVRenderState *_Nonnull state, float hz);
+
+/// Tone controls after the bass cut, before the limiter: bass shelf (150 Hz), mid peak at `midHz` (wide, Q 0.8)
+/// and treble shelf (5 kHz), each ±15 dB, 0 = off. Coefficients change without resetting the filters (no
+/// click while dragging a slider). Any thread.
+void SVRenderStateSetTone(SVRenderState *_Nonnull state, float bassDB, float midDB, float trebleDB, float midHz);
 
 /// Peak limiter after the gain and the bass cut: the output never goes above `ceiling` (linear, e.g. 0.891 =
 /// -1 dBFS). Instant attack, 150 ms release, same gain on every channel. On by default. Any thread.

@@ -22,6 +22,9 @@ public final class SoftVolumeEngine: @unchecked Sendable {
         case format(String)
         case ioProc(OSStatus)
         case start(OSStatus)
+        case noMembers
+        case layout(String)
+        case notRunning
 
         public var description: String {
             switch self {
@@ -31,6 +34,9 @@ public final class SoftVolumeEngine: @unchecked Sendable {
             case .format(let what): return "Unsupported audio format: \(what)."
             case .ioProc(let e): return "Creating the audio callback failed (\(fourCC(e)))."
             case .start(let e): return "Starting audio failed (\(fourCC(e)))."
+            case .noMembers: return "None of the devices in this multi-output is connected."
+            case .layout(let what): return "Unexpected output layout: \(what)."
+            case .notRunning: return "The audio device started but never asked for audio."
             }
         }
     }
@@ -45,6 +51,8 @@ public final class SoftVolumeEngine: @unchecked Sendable {
     private let state = SVRenderStateCreate()
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateUID = ""
+    private var tapUID = ""
     private var procID: AudioDeviceIOProcID?
 
     public init() {}
@@ -62,10 +70,20 @@ public final class SoftVolumeEngine: @unchecked Sendable {
     /// Bass cut (2nd-order high-pass) at `hz`, 0 = off. Lock-free, any thread; survives restarts.
     public func setBassCut(hz: Double) { SVRenderStateSetHighpass(state, Float(hz)) }
 
+    /// Tone controls (dB, 0 = flat): bass shelf at 150 Hz, mid peak at `midHz`, treble shelf at 5 kHz.
+    /// Lock-free, any thread; survives restarts.
+    public func setTone(bassDB: Double, midDB: Double, trebleDB: Double, midHz: Double) {
+        SVRenderStateSetTone(state, Float(bassDB), Float(midDB), Float(trebleDB), Float(midHz))
+    }
+
     /// Peak limiter: the output never exceeds `ceilingDB` dBFS. Lock-free, any thread; survives restarts.
     public func setLimiter(enabled: Bool, ceilingDB: Double = -1) {
         SVRenderStateSetLimiter(state, enabled ? 1 : 0, Float(pow(10, ceilingDB / 20)))
     }
+
+    /// IO cycles since start (a stalled device stops counting) and whether the tap ever delivered a sample.
+    public var cycles: UInt64 { UInt64(SVRenderStateCycles(state)) }
+    public var heardAudio: Bool { SVRenderStateHeardAudio(state) != 0 }
 
     public func takeDiagnostics() -> SoftVolumeDiagnostics {
         let d = SVRenderStateTakeDiagnostics(state)
@@ -88,8 +106,11 @@ public final class SoftVolumeEngine: @unchecked Sendable {
 
             let rate = CoreAudioQuery.value(aggregateID, kAudioDevicePropertyNominalSampleRate, initial: Float64(0)) ?? device.sampleRate
             SVRenderStateConfigure(state, rate > 0 ? rate : 48_000, Self.glideSeconds)
-            // Inputs of the output device itself (HDMI has none) come before the tap's.
-            SVRenderStateSetInputBufferOffset(state, UInt32(CoreAudioQuery.inputStreamCount(device.id)))
+            // The tap is the last input stream; inputs of the devices themselves come before it.
+            let inputs = CoreAudioQuery.inputStreamCount(aggregateID)
+            guard inputs > 0 else { throw EngineError.layout("the tap has no stream") }
+            SVRenderStateSetInputBufferOffset(state, UInt32(inputs - 1))
+            try setOutputLayout(for: device)
 
             var proc: AudioDeviceIOProcID?
             var err = AudioDeviceCreateIOProcID(aggregateID, SVIOProc, UnsafeMutableRawPointer(state), &proc)
@@ -97,6 +118,12 @@ public final class SoftVolumeEngine: @unchecked Sendable {
             procID = proc
             err = AudioDeviceStart(aggregateID, proc)
             guard err == noErr else { throw EngineError.start(err) }
+            // A muted tap without a running callback is silence: give the original audio back instead.
+            let deadline = Date().addingTimeInterval(2)
+            while SVRenderStateCycles(state) == 0 {
+                guard Date() < deadline else { throw EngineError.notRunning }
+                usleep(10_000)
+            }
         } catch {
             stop()
             throw error
@@ -111,12 +138,15 @@ public final class SoftVolumeEngine: @unchecked Sendable {
             AudioDeviceDestroyIOProcID(aggregateID, procID)
         }
         procID = nil
+        // Object IDs are reassigned when coreaudiod restarts: only destroy what is still ours by UID.
         if aggregateID != AudioObjectID(kAudioObjectUnknown) {
-            AudioHardwareDestroyAggregateDevice(aggregateID)
+            if CoreAudioQuery.string(aggregateID, kAudioDevicePropertyDeviceUID) == aggregateUID {
+                AudioHardwareDestroyAggregateDevice(aggregateID)
+            }
             aggregateID = AudioObjectID(kAudioObjectUnknown)
         }
         if tapID != AudioObjectID(kAudioObjectUnknown) {
-            AudioHardwareDestroyProcessTap(tapID)
+            if CoreAudioQuery.string(tapID, kAudioTapPropertyUID) == tapUID { AudioHardwareDestroyProcessTap(tapID) }
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
         device = nil
@@ -128,10 +158,13 @@ public final class SoftVolumeEngine: @unchecked Sendable {
     /// Prefers a tap of the device's own stream: it only catches audio going to this device (apps that play to
     /// headphones or a call app's own device are left alone) and has the device's channel layout. Falls back to
     /// the global stereo tap of every process.
+    ///
+    /// An aggregate or multi-output always uses the global tap: a tap on its UID mutes the apps but delivers only
+    /// zeros (measured on macOS 26.6).
     private func createTap(for device: AudioOutputDevice, excluding me: AudioObjectID) throws -> String {
         let exclude = [NSNumber(value: me)]
         var candidates: [(String, CATapDescription)] = []
-        if device.outputStreams > 0 {
+        if device.group == nil, device.outputStreams > 0 {
             candidates.append(("device stream", CATapDescription(__excludingProcesses: exclude, andDeviceUID: device.uid, withStream: 0)))
         }
         candidates.append(("global stereo", CATapDescription(__stereoGlobalTapButExcludeProcesses: exclude)))
@@ -147,22 +180,32 @@ public final class SoftVolumeEngine: @unchecked Sendable {
             if lastError == noErr, id != AudioObjectID(kAudioObjectUnknown) {
                 tapID = id
                 tapKind = kind
-                return desc.uuid.uuidString
+                tapUID = desc.uuid.uuidString
+                return tapUID
             }
         }
         throw EngineError.tap(lastError)
     }
 
     private func createAggregate(output device: AudioOutputDevice, tapUID: String) throws {
+        if device.transport == kAudioDeviceTransportTypeAggregate, device.group == nil { throw EngineError.noMembers }
+        // Real devices only. An aggregate inside an aggregate has no output streams.
+        let members: [[String: Any]] = device.group?.members.map { m in
+            var entry: [String: Any] = [kAudioSubDeviceUIDKey: m.uid, kAudioSubDeviceDriftCompensationKey: m.driftCompensation]
+            if let q = m.driftQuality { entry[kAudioSubDeviceDriftCompensationQualityKey] = q }
+            return entry
+        } ?? [[kAudioSubDeviceUIDKey: device.uid]]
+        aggregateUID = "local.bakeymenu.softvolume.\(UUID().uuidString)"
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "BA-KEY Software Volume",
-            kAudioAggregateDeviceUIDKey: "local.bakeymenu.softvolume.\(UUID().uuidString)",
-            kAudioAggregateDeviceMainSubDeviceKey: device.uid,
+            kAudioAggregateDeviceUIDKey: aggregateUID,
+            kAudioAggregateDeviceMainSubDeviceKey: device.group?.mainUID ?? device.uid,
             kAudioAggregateDeviceIsPrivateKey: true,
+            // Never stacked: the IOProc writes every device itself (see setOutputLayout).
             kAudioAggregateDeviceIsStackedKey: false,
             // Off: with it on, AudioDeviceStart would block until some app plays audio.
             kAudioAggregateDeviceTapAutoStartKey: false,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: device.uid]],
+            kAudioAggregateDeviceSubDeviceListKey: members,
             kAudioAggregateDeviceTapListKey: [[
                 kAudioSubTapUIDKey: tapUID,
                 kAudioSubTapDriftCompensationKey: true,
@@ -172,6 +215,19 @@ public final class SoftVolumeEngine: @unchecked Sendable {
         let err = AudioHardwareCreateAggregateDevice(description as CFDictionary, &id)
         guard err == noErr, id != AudioObjectID(kAudioObjectUnknown) else { throw EngineError.aggregate(err) }
         aggregateID = id
+    }
+
+    /// Tells the IOProc which output buffers belong to which device, and checks that every device is there.
+    private func setOutputLayout(for device: AudioOutputDevice) throws {
+        let streams = CoreAudioQuery.outputStreamCount(aggregateID)
+        let expected = device.group?.members.map(\.outputStreams) ?? [device.outputStreams]
+        guard streams > 0, streams == expected.reduce(0, +) else {
+            throw EngineError.layout("\(streams) output streams, expected \(expected)")
+        }
+        let groups = device.group?.mirrored == true ? expected.map { UInt32($0) } : []
+        guard SVRenderStateSetMirrorGroups(state, groups, UInt32(groups.count)) != 0 else {
+            throw EngineError.layout("too many devices (\(groups.count))")
+        }
     }
 
     /// The C IOProc handles 32-bit float only (what the HAL hands clients in practice).

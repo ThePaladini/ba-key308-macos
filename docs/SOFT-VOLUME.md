@@ -57,6 +57,32 @@ and the audio plays at fixed volume again. On a normal quit the app tears them d
 Starting and stopping run on a background serial queue. The first start shows the permission prompt, and
 the main thread must stay free for the key event tap.
 
+## Multi-output devices
+
+A multi-output device (Audio MIDI Setup) has no volume of its own, so the app drives it. Two things that work for
+a plain HDMI output fail there (measured on macOS 26.6 with an unmuted test tap):
+
+- A **tap on the multi-output's UID** mutes the apps but delivers only zeros.
+- An **aggregate nested in the app's aggregate** has no output streams, so there is nowhere to play the copy.
+
+So for an aggregate or multi-output the app uses the **global stereo tap**, and builds its private aggregate from
+the **real member devices**, keeping the configured clock and drift correction. For a multi-output, the callback
+writes the same left/right to every member with one gain, so the knob moves them all together. Each member's
+hardware volume is left as it is and sets the balance between them.
+
+Because the tap is global, an app that plays to some other device is also routed to the multi-output meanwhile.
+
+### Never leaving the Mac silent
+
+The tap mutes the original audio, so any failure has to remove it:
+- **Start:** the output streams must match the members, and the callback must run within 2 s. Otherwise the tap is
+  removed and the start is retried, up to 3 times.
+- **Callback stops running:** rebuilt after about 4 s.
+- **Apps play but the tap has only delivered zeros for 8 s** (no permission, for example): the tap is removed, and
+  the app tries again once nothing is playing.
+- **Rebuilds** when the default output, its format or its members change, when a member is unplugged or comes back,
+  and when coreaudiod restarts.
+
 ## Volume curve and keys
 
 The level (0–1, what the slider and the indicator show) maps to loudness on a decibel scale: the top 15/16
@@ -88,7 +114,34 @@ Distortion at the monitor ("blown-out" sound) has three usual causes, and each s
 | **Max volume** | Full (0 dB) | How loud 100 % is: 0, −3, −6, −9 or −12 dB. Monitor amplifiers often distort near full scale, and this gives them headroom. Steps and the indicator still go from 0 to 100 %. |
 | **Bass cut** | Off | Small built-in speakers can't play deep bass and distort trying. A 2nd-order high-pass (Butterworth) below 80, 120 or 180 Hz. Pick the lowest one that sounds clean. |
 
-All three are global (they fix the monitor's speakers, not a source) and saved.
+| **Bass / Mid / Treble** | 0 dB | Tone, ±0.5 dB steps (−12…+6 dB): a bass shelf at 150 Hz, a wide mid peak (Q 0.8) centered on 500 Hz–2.5 kHz, a treble shelf at 5 kHz. A "nasal", boxy sound is excess midrange: lower Mid. The coefficients change without resetting the filters, so dragging a slider doesn't click. |
+
+Order in the audio callback: volume → bass cut → bass → mid → treble → limiter → clamp. The limiter comes last,
+so boosting a band can't clip.
+
+### Presets
+
+| Preset | Bass cut | Bass | Mid | Treble | Max volume |
+|---|---|---|---|---|---|
+| Flat | off | 0 | 0 | 0 | 0 dB |
+| iMac 27" 2011 (A1312) | 180 Hz | 0 | −8 dB @ 500 Hz | +4 dB | 0 dB |
+| Voice (calls, videos) | 120 Hz | −2 dB | −3 dB @ 800 Hz | +2 dB | 0 dB |
+
+The iMac preset was **tuned by ear** on a 27" Mid 2011 (A1312) converted to a monitor (a converter board
+drives the original speakers, so macOS's own speaker processing is gone). It is not a microphone measurement.
+How it was found:
+1. Six equal-level pink-noise bands (150 Hz–10 kHz): all audible, so both woofers and tweeters work; the
+   **150 Hz** band sounded odd, which matches the cabinet resonance users report. Bass cut 180 Hz.
+2. Speech sounded boxy, "like a hand over the mouth and nose". A/B rounds over real speech (a YouTube video):
+   a mid cut at **500 Hz** beat 1 kHz, −8 dB / treble +4 beat −6 / +2, and −10 / +6 made no further difference,
+   so the gentler one stayed.
+
+No frequency response for these speakers is published. Background: the board schematic puts the
+woofer/tweeter crossover near 924 Hz, and Linux users (no macOS processing) report a thin, boxy sound.
+
+Changing any value afterwards shows "Custom".
+
+All of these are global (they fix the monitor's speakers, not a source) and saved.
 
 The menu also shows the last 5 seconds of levels: the input peak (above 0 dB the mix itself is clipping), how
 much the limiter pulled down, and dropouts. When something clips or is limited, a `soft volume: in peak …` line

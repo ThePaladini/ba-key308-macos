@@ -74,7 +74,8 @@ The `bakey info` command used for it is read-only.
   - **Sleep time**: how long the keyboard waits, idle, before it turns off its lights and disconnects
     (1–40 minutes or never; the Windows app only offers it on the 2.4G receiver).
   - **Software volume for HDMI/DisplayPort monitors** that have no volume in macOS: the volume keys and
-    the knob work again, with an on-screen indicator ([docs/SOFT-VOLUME.md](docs/SOFT-VOLUME.md)).
+    the knob work again, with an on-screen indicator. Works with multi-output devices too, and has bass, mid and
+    treble controls with presets ([docs/SOFT-VOLUME.md](docs/SOFT-VOLUME.md)).
   - Launch at login.
 - **Key Painter**: click or drag to color individual keys. Includes an eyedropper, fill, built-in
   layouts (WASD, arrows, rainbow…) and saved layouts. Colors are re-sent when the keyboard reconnects.

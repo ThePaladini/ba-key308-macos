@@ -16,9 +16,16 @@ public struct AudioOutputDevice: Equatable, Sendable {
     /// Some channel or the main element has a settable `kAudioDevicePropertyMute`.
     public let hasNativeMute: Bool
     public let transport: UInt32
+    /// Set when this is an aggregate or multi-output device.
+    public var group: AudioDeviceGroup? = nil
 
     /// Things that force the tap and aggregate device to be rebuilt when they change.
-    public var engineSignature: String { "\(id)|\(uid)|\(sampleRate)|\(outputChannels)|\(outputStreams)" }
+    public var engineSignature: String {
+        let members = group.map { g in
+            "|\(g.mirrored)|\(g.mainUID)|" + g.members.map { "\($0.id):\($0.uid):\($0.outputStreams):\($0.driftCompensation)" }.joined(separator: ",")
+        } ?? ""
+        return "\(id)|\(uid)|\(sampleRate)|\(outputChannels)|\(outputStreams)" + members
+    }
 
     public var transportName: String {
         switch transport {
@@ -32,6 +39,46 @@ public struct AudioOutputDevice: Equatable, Sendable {
         case kAudioDeviceTransportTypeVirtual: return "Virtual"
         case kAudioDeviceTransportTypeAggregate: return "Aggregate"
         default: return "Other"
+        }
+    }
+}
+
+/// The real devices behind an aggregate or multi-output device. An aggregate can't be nested inside another
+/// (it contributes no output streams), so the engine is built from these.
+public struct AudioDeviceGroup: Equatable, Sendable {
+    public struct Member: Equatable, Sendable {
+        public let id: AudioObjectID
+        public let uid: String
+        public let outputStreams: Int
+        public let driftCompensation: Bool
+        public let driftQuality: Int?
+    }
+    /// Connected members with outputs, in the aggregate's order.
+    public let members: [Member]
+    /// Clock source. The first connected member when the configured one is missing.
+    public let mainUID: String
+    /// True for a multi-output ("stacked"): every member plays the same channels.
+    public let mirrored: Bool
+
+    /// `available` maps the UID of each connected member to its object and output stream count.
+    init?(composition: [String: Any], available: [String: (id: AudioObjectID, outputStreams: Int)]) {
+        let list = composition[kAudioAggregateDeviceSubDeviceListKey] as? [[String: Any]] ?? []
+        let configuredMain = composition[kAudioAggregateDeviceMainSubDeviceKey] as? String
+        let present = list.compactMap { entry -> (String, AudioObjectID, Int, [String: Any])? in
+            guard let uid = entry[kAudioSubDeviceUIDKey] as? String, let d = available[uid], d.outputStreams > 0 else { return nil }
+            return (uid, d.id, d.outputStreams, entry)
+        }
+        guard let first = present.first else { return nil }
+        let mainIsPresent = present.contains { $0.0 == configuredMain }
+        let main = mainIsPresent ? configuredMain! : first.0
+        mainUID = main
+        mirrored = (composition[kAudioAggregateDeviceIsStackedKey] as? NSNumber)?.boolValue ?? false
+        members = present.map { uid, id, streams, entry in
+            let configured = (entry[kAudioSubDeviceDriftCompensationKey] as? NSNumber)?.boolValue ?? false
+            // With a substitute clock the configured flags no longer fit: everyone but the clock is corrected.
+            return Member(id: id, uid: uid, outputStreams: streams,
+                          driftCompensation: mainIsPresent ? configured : uid != main,
+                          driftQuality: (entry[kAudioSubDeviceDriftCompensationQualityKey] as? NSNumber)?.intValue)
         }
     }
 }
@@ -90,7 +137,7 @@ public enum CoreAudioQuery {
     public static func device(_ id: AudioObjectID) -> AudioOutputDevice? {
         guard let uid = string(id, kAudioDevicePropertyDeviceUID) else { return nil }
         let channels = outputChannelCount(id)
-        return AudioOutputDevice(
+        var device = AudioOutputDevice(
             id: id,
             uid: uid,
             name: string(id, kAudioObjectPropertyName) ?? uid,
@@ -100,9 +147,42 @@ public enum CoreAudioQuery {
             hasNativeVolume: anySettable(id, kAudioDevicePropertyVolumeScalar, channels: channels),
             hasNativeMute: anySettable(id, kAudioDevicePropertyMute, channels: channels),
             transport: value(id, kAudioDevicePropertyTransportType, initial: UInt32(0)) ?? 0)
+        device.group = group(of: id)
+        return device
     }
 
-    /// Input streams of a device (the aggregate lists its sub-devices' inputs before the tap's).
+    static func outputStreamCount(_ id: AudioObjectID) -> Int {
+        objectList(id, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput).count
+    }
+
+    /// Real members of an aggregate/multi-output, or nil for an ordinary device (or one with no member connected).
+    static func group(of id: AudioObjectID) -> AudioDeviceGroup? {
+        var addr = address(kAudioAggregateDevicePropertyComposition)
+        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        var value: Unmanaged<CFDictionary>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFDictionary>?>.size)
+        let err = withUnsafeMutablePointer(to: &value) { AudioObjectGetPropertyData(id, &addr, 0, nil, &size, $0) }
+        guard err == noErr, let composition = value?.takeRetainedValue() as? [String: Any] else { return nil }
+        var available: [String: (id: AudioObjectID, outputStreams: Int)] = [:]
+        for member in objectList(id, kAudioAggregateDevicePropertyActiveSubDeviceList) {
+            if let uid = string(member, kAudioDevicePropertyDeviceUID) {
+                available[uid] = (member, outputStreamCount(member))
+            }
+        }
+        return AudioDeviceGroup(composition: composition, available: available)
+    }
+
+    /// True when another process is playing to `device` (or to one of its members).
+    public static func isSomeonePlaying(to device: AudioOutputDevice) -> Bool {
+        let me = ownProcessObject()
+        let targets = Set([device.id] + (device.group?.members.map(\.id) ?? []))
+        return objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList).contains { process in
+            process != me
+                && value(process, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)) == 1
+                && !targets.isDisjoint(with: objectList(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput))
+        }
+    }
+
     static func inputStreamCount(_ id: AudioObjectID) -> Int {
         objectList(id, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput).count
     }

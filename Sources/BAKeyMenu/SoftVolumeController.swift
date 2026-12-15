@@ -38,11 +38,19 @@ final class SoftVolumeController: ObservableObject {
     @Published var maxOutputDB: Double { didSet { defaults.set(maxOutputDB, forKey: Keys.maxOutput); apply(showHUD: false) } }
     /// Bass cut frequency (0 = off): small speakers distort on deep bass.
     @Published var bassCutHz: Double { didSet { defaults.set(bassCutHz, forKey: Keys.bassCut); applySound() } }
+    /// Tone controls, in dB (0 = flat). "Nasal" small speakers: lower Mid around 800 Hz–1.5 kHz.
+    @Published var bassDB: Double { didSet { defaults.set(bassDB, forKey: Keys.bass); applySound() } }
+    @Published var midDB: Double { didSet { defaults.set(midDB, forKey: Keys.mid); applySound() } }
+    @Published var trebleDB: Double { didSet { defaults.set(trebleDB, forKey: Keys.treble); applySound() } }
+    /// Center of the Mid control.
+    @Published var midHz: Double { didSet { defaults.set(midHz, forKey: Keys.midHz); applySound() } }
     /// Last few seconds of levels, for the menu.
     @Published private(set) var meter: SoftVolumeDiagnostics?
 
     static let maxOutputChoices: [Double] = [0, -3, -6, -9, -12]
     static let bassCutChoices: [Double] = [0, 80, 120, 180]
+    static let midHzChoices: [Double] = [500, 800, 1000, 1500, 2500]
+    static let toneRange: ClosedRange<Double> = -12...6
 
     private enum Keys {
         static let enabled = "softVolume.enabled"
@@ -50,6 +58,10 @@ final class SoftVolumeController: ObservableObject {
         static let limiter = "softVolume.limiter"
         static let maxOutput = "softVolume.maxOutputDB"
         static let bassCut = "softVolume.bassCutHz"
+        static let bass = "softVolume.bassDB"
+        static let mid = "softVolume.midDB"
+        static let treble = "softVolume.trebleDB"
+        static let midHz = "softVolume.midHz"
     }
 
     private let defaults = UserDefaults.standard
@@ -63,7 +75,17 @@ final class SoftVolumeController: ObservableObject {
     private var runningSignature: String?
     private var generation = 0
 
-    private var defaultOutputListener: AudioPropertyListener?
+    private var systemListeners: [AudioPropertyListener] = []
+    private var watchdog = SoftVolumeWatchdog()
+    private var watchdogTimer: Timer?
+    /// Tap kinds that have delivered audio since launch: their silence is real silence.
+    private var provenTaps: Set<String> = []
+    /// Set after the watchdog gave the audio back: wait until nobody is playing before muting anyone again.
+    private var waitingForQuiet = false
+    /// Consecutive failed starts or rebuilds. Stops retrying after `maxFailures` until something changes.
+    private var failures = 0
+    private static let maxFailures = 3
+    private var failedSignature: String?
     private var deviceListeners: [AudioPropertyListener] = []
     private var watchedDevice: AudioObjectID?
     private var evaluateTask: Task<Void, Never>?
@@ -76,17 +98,29 @@ final class SoftVolumeController: ObservableObject {
         limiter = d.object(forKey: Keys.limiter) as? Bool ?? true
         maxOutputDB = d.object(forKey: Keys.maxOutput) as? Double ?? 0
         bassCutHz = d.object(forKey: Keys.bassCut) as? Double ?? 0
+        bassDB = d.object(forKey: Keys.bass) as? Double ?? 0
+        midDB = d.object(forKey: Keys.mid) as? Double ?? 0
+        trebleDB = d.object(forKey: Keys.treble) as? Double ?? 0
+        midHz = d.object(forKey: Keys.midHz) as? Double ?? 1000
         if #available(macOS 14.2, *) { engine = SoftVolumeEngine() } else { engine = nil }
         applySound()
 
         interceptor.handler = { [unowned self] event in
             MainActor.assumeIsolated { self.handleKey(event) }
         }
-        defaultOutputListener = AudioPropertyListener(
-            object: AudioObjectID(kAudioObjectSystemObject),
-            selector: kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        systemListeners = [
+            // The device list catches a multi-output member coming back.
+            AudioPropertyListener(object: system, selector: kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
                 MainActor.assumeIsolated { self?.scheduleEvaluate() }
-            }
+            },
+            AudioPropertyListener(object: system, selector: kAudioHardwarePropertyDevices) { [weak self] in
+                MainActor.assumeIsolated { self?.scheduleEvaluate() }
+            },
+            AudioPropertyListener(object: system, selector: kAudioHardwarePropertyServiceRestarted) { [weak self] in
+                MainActor.assumeIsolated { self?.audioServiceRestarted() }
+            },
+        ].compactMap { $0 }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.shutdown() }
@@ -126,6 +160,7 @@ final class SoftVolumeController: ObservableObject {
 
     func retry() {
         runningSignature = nil
+        clearFailures()
         updateInterceptor()
         evaluate()
     }
@@ -156,6 +191,55 @@ final class SoftVolumeController: ObservableObject {
         guard #available(macOS 14.2, *), let engine = engine as? SoftVolumeEngine else { return }
         engine.setLimiter(enabled: limiter)
         engine.setBassCut(hz: bassCutHz)
+        engine.setTone(bassDB: bassDB, midDB: midDB, trebleDB: trebleDB, midHz: midHz)
+    }
+
+    /// A complete sound setup: bass cut, tone, max volume. The limiter stays on in all of them.
+    struct SoundPreset: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let detail: String
+        let bassCutHz, bassDB, midDB, midHz, trebleDB, maxOutputDB: Double
+    }
+
+    /// Built-in starting points. The iMac one was tuned by ear (A/B rounds over speech) on a 27" Mid 2011
+    /// (A1312) converted to a monitor: 150 Hz (the reported cabinet resonance) sounded odd in a band test, and a
+    /// wide cut at 500 Hz plus a treble lift removed the boxy voice. Not a microphone measurement.
+    static let presets: [SoundPreset] = [
+        SoundPreset(id: "flat", name: "Flat", detail: "No tone change",
+                    bassCutHz: 0, bassDB: 0, midDB: 0, midHz: 1000, trebleDB: 0, maxOutputDB: 0),
+        SoundPreset(id: "imac-a1312", name: "iMac 27\" 2011 (A1312)",
+                    detail: "Calibrated by ear on a converted A1312: no boxy \"hand over the mouth\" voice, no 150 Hz cabinet boom",
+                    bassCutHz: 180, bassDB: 0, midDB: -8, midHz: 500, trebleDB: 4, maxOutputDB: 0),
+        SoundPreset(id: "voice", name: "Voice (calls, videos)",
+                    detail: "Clear speech: less low end and boxiness, a lift for consonants",
+                    bassCutHz: 120, bassDB: -2, midDB: -3, midHz: 800, trebleDB: 2, maxOutputDB: 0),
+    ]
+
+    /// The preset that matches the current settings, or nil ("Custom").
+    var currentPreset: SoundPreset? {
+        Self.presets.first {
+            $0.bassCutHz == bassCutHz && $0.bassDB == bassDB && $0.midDB == midDB && $0.midHz == midHz
+                && $0.trebleDB == trebleDB && $0.maxOutputDB == maxOutputDB
+        }
+    }
+
+    func apply(_ preset: SoundPreset) {
+        bassCutHz = preset.bassCutHz
+        bassDB = preset.bassDB
+        midDB = preset.midDB
+        midHz = preset.midHz
+        trebleDB = preset.trebleDB
+        maxOutputDB = preset.maxOutputDB
+        limiter = true
+        AppLog.write("soft volume: preset \(preset.id)")
+    }
+
+    func resetTone() {
+        bassDB = 0
+        midDB = 0
+        trebleDB = 0
+        midHz = 1000
     }
 
     private func apply(showHUD: Bool) {
@@ -220,6 +304,7 @@ final class SoftVolumeController: ObservableObject {
     private func evaluate() {
         guard enabled else {
             stopEngine()
+            clearFailures()
             watch(nil)
             output = nil
             phase = .off
@@ -236,7 +321,7 @@ final class SoftVolumeController: ObservableObject {
             phase = .noOutput
             return
         }
-        watch(device.id)
+        watch(device.id, isGroup: device.group != nil || device.transport == kAudioDeviceTransportTypeAggregate)
         if output?.uid != device.uid { volume = savedVolume(for: device.uid) }
         output = device
 
@@ -249,19 +334,41 @@ final class SoftVolumeController: ObservableObject {
             return
         }
         if runningSignature == device.engineSignature, phase == .active || phase == .starting { return }
+        if failedSignature != device.engineSignature { clearFailures() }
+        if waitingForQuiet || failures >= Self.maxFailures { return }
         startEngine(for: device)
     }
 
-    private func watch(_ id: AudioObjectID?) {
+    private func clearFailures() {
+        failures = 0
+        failedSignature = nil
+        waitingForQuiet = false
+    }
+
+    /// coreaudiod restarted: the tap and the aggregate are gone and every object ID may be different.
+    private func audioServiceRestarted() {
+        AppLog.write("soft volume: coreaudiod restarted, rebuilding")
+        stopEngine()
+        phase = .noOutput
+        watch(nil)
+        clearFailures()
+        scheduleEvaluate(delay: 1)
+    }
+
+    private func watch(_ id: AudioObjectID?, isGroup: Bool = false) {
         guard id != watchedDevice else { return }
         watchedDevice = id
         deviceListeners = []
         guard let id else { return }
-        let selectors: [(AudioObjectPropertySelector, AudioObjectPropertyScope)] = [
+        var selectors: [(AudioObjectPropertySelector, AudioObjectPropertyScope)] = [
             (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
             (kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput),
             (kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal),
         ]
+        if isGroup {   // a member was added, removed, unplugged or plugged back in
+            selectors.append((kAudioAggregateDevicePropertyComposition, kAudioObjectPropertyScopeGlobal))
+            selectors.append((kAudioAggregateDevicePropertyActiveSubDeviceList, kAudioObjectPropertyScopeGlobal))
+        }
         deviceListeners = selectors.compactMap { selector, scope in
             AudioPropertyListener(object: id, selector: selector, scope: scope) { [weak self] in
                 MainActor.assumeIsolated { self?.scheduleEvaluate() }
@@ -283,7 +390,8 @@ final class SoftVolumeController: ObservableObject {
             var failure: String?
             do {
                 try engine.start(on: device, gain: gain)
-                AppLog.write("soft volume: running, \(engine.tapKind) tap")
+                let members = device.group.map { " → " + $0.members.map(\.uid).joined(separator: " + ") } ?? ""
+                AppLog.write("soft volume: running, \(engine.tapKind) tap\(members)")
             } catch {
                 failure = "\(error)"
                 AppLog.write("soft volume: start failed: \(error)")
@@ -291,14 +399,62 @@ final class SoftVolumeController: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, gen == self.generation else { return }
                 if let failure {
-                    self.runningSignature = nil
-                    self.phase = .failed(failure)
+                    // The engine already removed its tap, so the original audio is back.
+                    self.recordFailure(failure, signature: device.engineSignature)
                 } else {
                     self.phase = .active
                     self.startMeter()
+                    self.startWatchdog()
                     engine.setGain(self.outputGain)   // in case a key moved it while starting
                 }
             }
+        }
+    }
+
+    private func recordFailure(_ message: String, signature: String) {
+        runningSignature = nil
+        failedSignature = signature
+        failures += 1
+        phase = .failed(message)
+        if failures < Self.maxFailures { scheduleEvaluate(delay: Double(failures) * 3) }
+    }
+
+    private func startWatchdog() {
+        watchdog = SoftVolumeWatchdog()
+        guard watchdogTimer == nil else { return }
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: SoftVolumeWatchdog.interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.watchdogTick() }
+        }
+    }
+
+    private func watchdogTick() {
+        guard let output else { return }
+        if waitingForQuiet {
+            guard !CoreAudioQuery.isSomeonePlaying(to: output) else { return }
+            clearFailures()
+            evaluate()
+            return
+        }
+        guard isActive, #available(macOS 14.2, *), let engine = engine as? SoftVolumeEngine else { return }
+        let kind = engine.tapKind
+        let heard = engine.heardAudio
+        if heard { provenTaps.insert(kind) }
+        let proven = heard || provenTaps.contains(kind)
+        let action = watchdog.tick(cycles: engine.cycles, heardAudio: proven,
+                                   someonePlaying: !proven && CoreAudioQuery.isSomeonePlaying(to: output))
+        switch action {
+        case .none:
+            break
+        case .rebuild:
+            AppLog.write("soft volume: audio callback stalled, rebuilding")
+            stopEngine()
+            recordFailure("The audio device stopped asking for audio.", signature: output.engineSignature)
+        case .release:
+            AppLog.write("soft volume: apps are playing but the \(kind) tap is silent, giving the original audio back")
+            stopEngine()
+            failedSignature = output.engineSignature
+            waitingForQuiet = true
+            phase = .failed("macOS isn't delivering the audio to BA-KEY Menu, so the original sound was restored. Check the System Audio Recording permission.")
         }
     }
 

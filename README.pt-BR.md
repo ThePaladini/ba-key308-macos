@@ -72,7 +72,8 @@ O comando `bakey info` usado no relato só lê, não altera nada.
   - **Tempo para dormir**: quanto tempo o teclado espera, parado, antes de apagar as luzes e desconectar
     (de 1 a 40 minutos ou nunca; o app do Windows só oferece isso pelo receptor 2.4G).
   - **Volume por software para monitores HDMI/DisplayPort** sem controle de volume no macOS: as teclas de
-    volume e o knob voltam a funcionar, com indicador na tela. Precisa das permissões de Acessibilidade e de
+    volume e o knob voltam a funcionar, com indicador na tela. Também funciona com saída múltipla (multi-output) e tem
+    controles de grave, médio e agudo com presets. Precisa das permissões de Acessibilidade e de
     Gravação de Áudio do Sistema.
   - Abrir ao iniciar sessão.
 - **Pintor de teclas**: clique ou arraste para colorir cada tecla. Tem conta-gotas, preenchimento,
